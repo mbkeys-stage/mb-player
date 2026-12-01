@@ -270,8 +270,8 @@ select option{background:#fff;color:#101216}
       <div class="row2"><span>Saída</span><select id="aCh" aria-label="Mono ou estéreo"><option value="st">Estéreo</option><option value="mono">Mono</option></select></div>
       <div class="row2"><span>Buffer<small>Menor = menos atraso, mas pode picotar. Ao mudar, o som reinicia.</small></span>
         <select id="aBuf" aria-label="Tamanho do buffer"><option value="i">Mínimo (menor atraso)</option><option value="l">Baixo</option><option value="m">Médio</option><option value="h">Alto (mais estável)</option></select></div>
-      <div class="row2"><span>Polifonia máxima<small>Limite de vozes ao mesmo tempo. As mais antigas são cortadas primeiro.</small></span>
-        <select id="aPoly" aria-label="Polifonia máxima"><option value="64">Baixa (64)</option><option value="128">Média (128)</option><option value="192">Alta (192)</option><option value="9999">Sem limite</option></select></div>
+      <div class="row2"><span>Polifonia máxima<small>Limite de vozes. Passando dele, as notas já soltas são cortadas primeiro. As seguradas só em último caso (o dobro do limite).</small></span>
+        <select id="aPoly" aria-label="Polifonia máxima"><option value="64">Baixa (64)</option><option value="128">Média (128)</option><option value="192">Alta (192)</option><option value="256">Muito alta (256)</option><option value="9999">Sem limite</option></select></div>
       <div class="row2"><span>Memória<small>Timbres carregados, notas em cache e vozes ativas.</small></span><div class="val" id="aMem"></div></div>
       <div class="row2"><span>Afinação (A4)</span><select id="aTune" aria-label="Afinação"><option>438</option><option>439</option><option>440</option><option>441</option><option>442</option><option>443</option><option>444</option></select></div>
       <label class="row2"><span>Manter a tela ligada</span><input type="checkbox" class="tg" id="aWake"></label>
@@ -354,6 +354,7 @@ function parseSF2(buf){
         regs.push({lo:Math.max(kr[0],kp[0]),hi:Math.min(kr[1],kp[1]),vl:Math.max(vr[0],vp[0]),vh:Math.min(vr[1],vp[1]),
           si:I[53],root:(I[58]!==undefined&&I[58]>=0)?I[58]:h.pk,tune:g(51)*100+g(52)+h.co,
           att:g(48),pan:g(17),loop:((I[54]??0)&3)===1||((I[54]??0)&3)===3,
+          so:(I[0]??0)+(I[4]??0)*32768,lso:(I[2]??0)+(I[45]??0)*32768,leo:(I[3]??0)+(I[50]??0)*32768,
           a:g(34,-12000),d:g(36,-12000),s:g(37),r:g(38,-12000)});
       }
     }
@@ -411,9 +412,10 @@ function killV(v){
   (g.cancelAndHoldAtTime||g.cancelScheduledValues).call(g,t);g.setTargetAtTime(0,t,.01);
   try{v.src.stop(t+.08)}catch{}
 }
-function steal(k){
+function steal(k,hard){
   let c=0;
   for(const pass of [1,2]){
+    if(pass===2&&!hard)return;
     for(const v of LIVE){
       if(c>=k)return;
       if(v.k||(pass===1&&!v.r))continue;
@@ -431,7 +433,7 @@ function noteOn(s,n,vel){
     src.buffer=sampleBuf(s.sf,r.si);
     src.playbackRate.value=Math.pow(2,((n-r.root)*100+r.tune)/1200);
     src.detune.value=s.bend+tuneC();
-    if(r.loop){src.loop=true;src.loopStart=(h.ls-h.s)/src.buffer.sampleRate;src.loopEnd=(h.le-h.s)/src.buffer.sampleRate}
+    if(r.loop){src.loop=true;src.loopStart=(h.ls+(r.lso||0)-h.s)/src.buffer.sampleRate;src.loopEnd=(h.le+(r.leo||0)-h.s)/src.buffer.sampleRate}
     const e=ctx.createGain(),pan=clamp(r.pan/500,-1,1),usePan=Math.abs(pan)>.016;
     const pk=(vel/127)**2*Math.pow(10,-r.att/200)*(usePan?1:Math.SQRT1_2);
     const a=Math.max(.003,T(r.a)),su=Math.pow(10,-clamp(r.s,0,1440)/200);
@@ -441,13 +443,13 @@ function noteOn(s,n,vel){
     let p=null;
     src.connect(e);
     if(usePan){p=ctx.createStereoPanner();p.pan.value=pan;e.connect(p);p.connect(s.in)}else e.connect(s.in);
-    src.start(t);
+    src.start(t,r.so>0?r.so/src.buffer.sampleRate:0);
     const v={src,e,p,s,n,rel:T(r.r),k:false,r:false,m:false};
     src.onended=()=>dropV(v);
     if(modVal>.005&&lfoG&&S.cfg.mod&&s.fx.mod){lfoG.connect(src.detune);v.m=true}
     LIVE.add(v);nLive++;vs.push(v);
   }
-  if(vs.length){(s.v[n]??=[]).push(...vs);if(nLive>(S.cfg.poly||128))steal(nLive-(S.cfg.poly||128))}
+  if(vs.length){(s.v[n]??=[]).push(...vs);const lim=S.cfg.poly||128;if(nLive>lim)steal(nLive-lim,false);if(nLive>lim*2)steal(nLive-lim*2,true)}
 }
 function noteOff(s,n){
   const vs=s.v[n];if(!vs)return;delete s.v[n];
@@ -503,7 +505,7 @@ function onMidi(e){
     if(!s.regs||!s.on||(s.ch>=0&&s.ch!==c))continue;
     const ky=c*128+a,sh=12*s.fx.oct+s.fx.tr;
     let m=a;
-    if(k===9&&b>0){m=clamp(a+sh,0,127);s.om[ky]=m}
+    if(k===9&&b>0){m=clamp(a+sh,0,127);s.om[ky]=m;if(s.held.has(m)){s.held.delete(m);noteOff(s,m)}}
     else if(k===8||k===9){m=s.om[ky]??clamp(a+sh,0,127);delete s.om[ky]}
     if(k===9&&b>0)noteOn(s,m,vcur(b));
     else if(k===8||k===9){s.sus?s.held.add(m):noteOff(s,m)}
